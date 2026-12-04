@@ -1,0 +1,21 @@
+version: 2
+
+sphinx:
+  configuration: doc/conf.py
+
+python:
+  install:
+    - method: pip
+      path: .
+      extra_requirements:
+        - doc
+
+build:
+  os: "ubuntu-26.04"
+  tools:
+    python: "3.14"
+  jobs:
+    post_checkout:
+      # reno requires full repo
+      - git fetch --unshallow || true
+      - git fetch --all --tags || true

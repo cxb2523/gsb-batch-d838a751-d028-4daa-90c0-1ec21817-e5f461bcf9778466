@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+#
+# Wrapper script to be deployed on machines whose network interfaces should be
+# controllable via the RawNetworkInterfaceDriver. A /etc/labgrid/helpers.yaml
+# can deny access to network interfaces. See below.
+#
+# This is intended to be used via sudo. For example, add via visudo:
+# %developers ALL = NOPASSWD: /usr/sbin/labgrid-raw-interface
+
+import argparse
+import os
+import shlex
+import string
+import sys
+import subprocess
+import json
+import struct
+import fcntl
+
+import yaml
+
+
+def get_sudo_uid() -> int:
+    uid = os.environ["SUDO_UID"]
+    if uid is not None:
+        return int(uid)
+
+
+def get_denylist():
+    denylist_file = "/etc/labgrid/helpers.yaml"
+    try:
+        with open(denylist_file) as stream:
+            data = yaml.load(stream, Loader=yaml.SafeLoader)
+    except (PermissionError, FileNotFoundError, AttributeError) as e:
+        raise Exception(f"No configuration file ({denylist_file}), inaccessable or invalid yaml") from e
+
+    denylist = data.get("raw-interface", {}).get("denied-interfaces", [])
+
+    if not isinstance(denylist, list):
+        raise Exception("No explicit denied-interfaces or not a list, please check your configuration")
+
+    denylist.append("lo")
+
+    return denylist
+
+def open_tap(name, device="/dev/net/tun"):
+    TUNSETIFF = 0x400454CA
+    IFF_NO_PI = 0x1000
+    O_RDWR = 0x2
+    IFF_TAP = 0x0002
+
+    flags = IFF_TAP | IFF_NO_PI
+    name = name.encode()
+    ifr_name = name + b"\x00" * (16 - len(name))
+    ifr = struct.pack("16sH22s", ifr_name, flags, b"\x00" * 22)
+
+    fd = os.open(device, O_RDWR)
+    fcntl.ioctl(fd, TUNSETIFF, ifr)
+    return fd
+
+
+def get_macvtap_name():
+    """
+    Return a unique name for the macvtap-interface during creation.
+
+    The name contains our PID, so concurrent calls to `labgrid-raw-interface` can not collide:
+    the interface only exists under this name while this process runs until it is either moved
+    into the namespace or deleted.
+    """
+
+    # PID is limited to 7 digits (PID_MAX_LIMIT) in the kernel, but use a modulo to make sure we really stay below
+    # the character limit for interface names.
+    return f"lgmvtap{os.getpid() % 10**7}"
+
+
+def handle_ns_macvtap(options):
+    # Use macvtap in bridge mode. This is more consistent than using hairpin
+    # mode and relying on a switch to relay packets back into the interface.
+
+    # TODO: Can simplify this to use the "-echo" option for "ip link add" once iproute2 v6.0.0+ is ubiquitous.
+    ifname_new = get_macvtap_name()
+    subprocess.check_call(["ip", "link", "add", "link", options.ifname, "name", ifname_new, "type", "macvtap", "mode", "bridge"])
+    try:
+        output = subprocess.check_output(["ip", "-j", "link", "show", ifname_new])
+        info = json.loads(output)
+        assert len(info) == 1
+        ifindex_new = info[0]["ifindex"]
+        # Set the flag that tells the kernel to allow multicast to flow through
+        # the macvtap. This is required to be done on the exporter side for the
+        # client to receive multicast groups that the exporter is not listening
+        # to. Note that the client still needs to do multicast group membership
+        # to tell intermediate routers about the groups, this just prevents the
+        # kernel from filtering them out before they are sent to the tap.
+        subprocess.check_call(["ip", "link", "set", "allmulticast", "on", "dev", ifname_new])
+
+        if options.mac_address:
+            subprocess.check_call(
+                ["ip", "link", "set", "address", options.mac_address, "dev", ifname_new])
+        subprocess.check_call(
+            ["ip", "link", "set", "dev", ifname_new, "name", "macvtap0", "up", "netns", str(options.pid)]
+        )
+    except:
+        subprocess.check_call(
+            ["ip", "link", "del", ifname_new]
+        )
+        raise
+    tap_name = f"/dev/tap{ifindex_new}"
+    uid = get_sudo_uid()
+    os.chown(
+        path=tap_name,
+        uid=uid,
+        gid=-1,
+        follow_symlinks=False,
+    )
+
+    with os.fdopen(open_tap(ifname_new, device=tap_name)) as macvtap_fd:
+        os.set_inheritable(macvtap_fd.fileno(), True)
+        os.execlp("labgrid-tap-fwd", "labgrid-tap-fwd", str(macvtap_fd.fileno()))
+
+
+def main(program, options):
+    if not options.ifname:
+        raise ValueError("Empty interface name.")
+    if any((c == "/" or c.isspace()) for c in options.ifname):
+        raise ValueError(f"Interface name '{options.ifname}' contains invalid characters.")
+    if len(options.ifname) > 15:
+        raise ValueError(f"Interface name '{options.ifname}' is too long.")
+
+    denylist = get_denylist()
+
+    if options.ifname in denylist:
+        raise ValueError(f"Interface name '{options.ifname}' is denied in denylist.")
+
+    programs = ["tcpreplay", "tcpdump", "ip", "ethtool", "ns-macvtap"]
+    if program not in programs:
+        raise ValueError(f"Invalid program {program} called with wrapper, valid programs are: {programs}")
+
+    args = [
+        program,
+    ]
+
+    if program == "tcpreplay":
+        args.append(f"--intf1={options.ifname}")
+        args.append("-")
+
+    elif program == "tcpdump":
+        args.append("-n")
+        args.append(f"--interface={options.ifname}")
+        # Write out each packet as it is received
+        args.append("--packet-buffered")
+        # Capture complete packets (for compatibility with older tcpdump versions)
+        args.append("--snapshot-length=0")
+        args.append("-w")
+        args.append("-")
+
+        if options.count:
+            args.append("-c")
+            args.append(str(options.count))
+
+        if options.timeout:
+            args = ["timeout", "--signal=INT", "--preserve-status", str(options.timeout)] + args
+
+    elif program == "ip":
+        args.append("link")
+        args.append("set")
+        args.append("dev")
+        args.append(options.ifname)
+        args.append(options.action)
+
+    elif program == "ethtool":
+        allowed_chars = set(string.ascii_letters + string.digits + "-/:")
+
+        if options.subcommand == "change":
+            for arg in options.ethtool_change_args:
+                if arg.startswith("-") or not allowed_chars.issuperset(arg):
+                    raise ValueError(f"ethtool --change arg '{arg}' contains invalid characters")
+
+            args.append("--change")
+            args.append(options.ifname)
+            args.extend(options.ethtool_change_args)
+
+        elif options.subcommand == "set-eee":
+            for arg in options.ethtool_set_eee_args:
+                if arg.startswith("-") or not allowed_chars.issuperset(arg):
+                    raise ValueError(f"ethtool --set-eee arg '{arg}' contains invalid characters")
+
+            args.append("--set-eee")
+            args.append(options.ifname)
+            args.extend(options.ethtool_set_eee_args)
+
+        elif options.subcommand == "pause":
+            for arg in options.ethtool_pause_args:
+                if arg.startswith("-") or not allowed_chars.issuperset(arg):
+                    raise ValueError(f"ethtool --pause arg '{arg}' contains invalid characters")
+
+            args.append("--pause")
+            args.append(options.ifname)
+            args.extend(options.ethtool_pause_args)
+
+    elif program == "ns-macvtap":
+        if options.dry_run:
+            raise NotImplementedError("ns-macvtap does not support dry run")
+
+        handle_ns_macvtap(options)
+        return
+
+    if options.dry_run:
+        print(shlex.join(args))
+        return
+
+    try:
+        os.execvp(args[0], args)
+    except FileNotFoundError as e:
+        raise RuntimeError(f"Missing {program} binary") from e
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-d", "--debug", action="store_true", default=False, help="enable debug mode")
+    parser.add_argument("--dry-run", action="store_true", default=False, help="shows what command would be executed")
+    subparsers = parser.add_subparsers(dest="program", help="program to run")
+
+    # tcpdump
+    tcpdump_parser = subparsers.add_parser("tcpdump")
+    tcpdump_parser.add_argument("ifname", type=str, help="interface name")
+    tcpdump_parser.add_argument("count", type=int, nargs="?", default=None, help="amount of frames to capture while recording")
+    tcpdump_parser.add_argument(
+        "--timeout", type=int, default=None, help="Amount of time to capture while recording. 0 means capture forever"
+    )
+
+    # tcpreplay
+    tcpreplay_parser = subparsers.add_parser("tcpreplay")
+    tcpreplay_parser.add_argument("ifname", type=str, help="interface name")
+
+    # ip
+    ip_parser = subparsers.add_parser("ip")
+    ip_parser.add_argument("ifname", type=str, help="interface name")
+    ip_parser.add_argument("action", type=str, choices=["up", "down"], help="action, one of {%(choices)s}")
+
+    # ethtool
+    ethtool_parser = subparsers.add_parser("ethtool")
+    ethtool_subparsers = ethtool_parser.add_subparsers(dest="subcommand")
+
+    # ethtool: change
+    ethtool_change_parser = ethtool_subparsers.add_parser("change")
+    ethtool_change_parser.add_argument("ifname", type=str, help="interface name")
+    ethtool_change_parser.add_argument(
+        "ethtool_change_args", metavar="ARG", nargs=argparse.REMAINDER, help="ethtool --change args"
+    )
+
+    # ethtool: set-eee
+    ethtool_change_parser = ethtool_subparsers.add_parser("set-eee")
+    ethtool_change_parser.add_argument("ifname", type=str, help="interface name")
+    ethtool_change_parser.add_argument(
+        "ethtool_set_eee_args", metavar="ARG", nargs=argparse.REMAINDER, help="ethtool --set-eee args"
+    )
+
+    # ethtool: pause
+    ethtool_change_parser = ethtool_subparsers.add_parser("pause")
+    ethtool_change_parser.add_argument("ifname", type=str, help="interface name")
+    ethtool_change_parser.add_argument(
+        "ethtool_pause_args", metavar="ARG", nargs=argparse.REMAINDER, help="ethtool --pause args"
+    )
+
+    # ns-macvtap
+    ns_mactap_parser = subparsers.add_parser("ns-macvtap")
+    ns_mactap_parser.add_argument("ifname", type=str, help="interface name")
+    ns_mactap_parser.add_argument("pid", type=int, help="pid of namespace agent")
+    ns_mactap_parser.add_argument("--mac-address", type=str, metavar="ADDRESS", help="Set interface MAC address to ADDRESS")
+
+    args = parser.parse_args()
+    try:
+        main(args.program, args)
+    except Exception as e:  # pylint: disable=broad-except
+        if args.debug:
+            import traceback
+
+            traceback.print_exc(file=sys.stderr)
+        print(f"ERROR: {e}", file=sys.stderr)
+        exit(1)

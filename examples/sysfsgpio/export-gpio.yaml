@@ -1,0 +1,4 @@
+desk:
+    SysfsGPIO:
+        index: 60
+        invert: False
