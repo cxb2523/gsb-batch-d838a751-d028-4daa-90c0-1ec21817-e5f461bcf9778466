@@ -1,0 +1,16 @@
+---
+fixes:
+  - |
+    Fix resource leaks in ``RawNetworkInterfaceDriver.setup_netns`` by
+    tearing down the full forwarding chain on every exit path. Both the
+    remote and the local tap forward processes are now terminated and
+    reaped, the tap file descriptor is closed, and all sockets created in
+    the namespace are released, whether setup succeeded, timed out, a
+    forwarder died, or the caller raised inside the ``with`` block. A
+    forwarder exiting during the waits now raises an ``ExecutionError``
+    containing its exit code instead of causing a timeout.
+  - |
+    Make closing an :class:`~labgrid.util.netns.NSSocket` idempotent: after
+    ``close()`` or ``detach()`` the remote close request is sent at most
+    once, even when the method is called repeatedly, and the corresponding
+    entry is removed from the remote ``socket_table``.

@@ -51,9 +51,15 @@ class NSSocket(socket.socket):
         return self
 
     def __close_remote_sock(self):
-        if self.__sockid:
-            self.__netns.socket_close(self.__sockid)
-            self.__sockid = None
+        # Reset the sockid before notifying the remote side, so that repeated
+        # close()/detach() calls never send another close request for the same
+        # socket. The remote agent closes the mirror socket and removes the
+        # entry from its socket_table in response to the single close request.
+        sockid = self.__sockid
+        if sockid is None:
+            return
+        self.__sockid = None
+        self.__netns.socket_close(sockid)
 
     def __forward_function(self, name):
         def wrap(*args, **kwargs):
@@ -167,6 +173,17 @@ class NetNamespace:
         if err:
             raise OSError(*err)
         return result
+
+    def close_all_sockets(self):
+        """Close every socket still tracked in the namespace.
+
+        This guarantees that no sockets created through :meth:`socket` remain
+        open in the namespace when it is torn down, even when the caller forgot
+        to close individual :class:`NSSocket` objects. Each entry is removed
+        from the agent's socket table by the close request.
+        """
+        for sockid in self._agent.list_sockets():
+            self._agent.socket_close(sockid)
 
     @contextlib.contextmanager
     def _microsocks_proxy(self, port=1080):

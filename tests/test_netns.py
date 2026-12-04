@@ -11,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from labgrid.util.agentwrapper import AgentWrapper
-from labgrid.util.netns import DefaultNetNamespace, NetNamespace
+from labgrid.util.netns import DefaultNetNamespace, NetNamespace, NSSocket
 
 
 def netns_allowed():
@@ -218,3 +218,110 @@ def test_default_links(monkeypatch):
     check_output.assert_called_with(["ip", "-j", "link"])
     with pytest.raises(KeyError, match="Interface missing not found"):
         DefaultNetNamespace("missing").ifindex()
+
+
+class _FakeAgent:
+    """Stand-in for a remote netns agent, tracking its socket_table."""
+
+    def __init__(self):
+        self.socket_table = {}
+        self._next_id = 1
+
+    def create_socket(self, *args, **kwargs):
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        # The caller gets one end as an FD; the agent keeps the other end as
+        # the mirror socket, just like the real agent does.
+        sockid = self._next_id
+        self._next_id += 1
+        self.socket_table[sockid] = a
+        return ({"id": sockid}, b.detach())
+
+    def socket_close(self, sockid):
+        if sockid in self.socket_table:
+            self.socket_table.pop(sockid).close()
+
+    def socket_call(self, sockid, func, args, kwargs):
+        raise AssertionError("socket_call should not be used by these tests")
+
+    def socket_dup(self, sockid):
+        raise AssertionError("socket_dup should not be used by these tests")
+
+    def list_sockets(self):
+        return list(self.socket_table.keys())
+
+
+@pytest.fixture
+def fake_ns_agent():
+    agent = _FakeAgent()
+    netns = NetNamespace(agent)
+    yield netns, agent
+    for s in list(agent.socket_table.values()):
+        s.close()
+    agent.socket_table.clear()
+
+
+def _make_nssocket(netns_agent_pair):
+    netns, agent = netns_agent_pair
+    ret, fd = agent.create_socket()
+    return NSSocket(fileno=fd)._attach_remote_sock(ret["id"], agent)
+
+
+def test_socket_close_is_idempotent(fake_ns_agent):
+    netns, agent = fake_ns_agent
+    sock = _make_nssocket(fake_ns_agent)
+    sockid = next(iter(agent.socket_table))
+
+    # Spy on the close request to make sure it is only sent once.
+    agent.socket_close = Mock(side_effect=agent.socket_close)
+
+    sock.close()
+    assert agent.list_sockets() == []
+    sock.close()  # must not resend the close request
+    sock.close()
+
+    agent.socket_close.assert_called_once_with(sockid)
+
+
+def test_socket_detach_is_idempotent_and_releases_remote_entry(fake_ns_agent):
+    netns, agent = fake_ns_agent
+    sock = _make_nssocket(fake_ns_agent)
+
+    agent.socket_close = Mock(side_effect=agent.socket_close)
+
+    fd = sock.detach()
+    assert agent.list_sockets() == []
+    # detach() hands the FD to the caller, so it must be closed manually.
+    os.close(fd)
+
+    # A second detach must not reach the remote agent; the local socket is
+    # already detached, so super().detach() would raise ValueError.
+    with pytest.raises(ValueError):
+        sock.detach()
+    agent.socket_close.assert_called_once()
+
+
+def test_socket_close_then_forwarded_call_raises_ebadf(fake_ns_agent):
+    netns, agent = fake_ns_agent
+    sock = _make_nssocket(fake_ns_agent)
+    sock.close()
+    assert agent.list_sockets() == []
+    with pytest.raises(OSError) as exc_info:
+        sock.bind(("127.0.0.1", 5000))
+    assert exc_info.value.errno == errno.EBADF
+
+
+def test_close_all_sockets_releases_every_remote_socket(fake_ns_agent):
+    netns, agent = fake_ns_agent
+    first = _make_nssocket(fake_ns_agent)
+    second = _make_nssocket(fake_ns_agent)
+    assert len(agent.list_sockets()) == 2
+
+    netns.close_all_sockets()
+
+    assert agent.list_sockets() == []
+    # The local mirror FDs remain usable until closed by the caller.
+    first.close()
+    second.close()
+    netns.close_all_sockets()  # nothing left, must be a no-op
+    assert agent.list_sockets() == []
+

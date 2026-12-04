@@ -2,24 +2,50 @@
 import contextlib
 import json
 import logging
+import os
 import shlex
 import subprocess
 import time
-import os
 
 import attr
 
-from .common import Driver
-from .exception import ExecutionError
 from ..factory import target_factory
+from ..resource.common import NetworkResource
+from ..resource.remote import RemoteNetworkInterface
 from ..step import step
 from ..util.agentwrapper import AgentWrapper
 from ..util.helper import processwrapper
 from ..util.managedfile import ManagedFile
-from ..util.timeout import Timeout
 from ..util.netns import DefaultNetNamespace, NetNamespace
-from ..resource.common import NetworkResource
-from ..resource.remote import RemoteNetworkInterface
+from ..util.timeout import Timeout
+from .common import Driver
+from .exception import ExecutionError
+
+
+def _terminate_forward(proc):
+    """Terminate a tap forward process and reap it, closing its pipes.
+
+    This is safe to call from an ExitStack callback on every teardown path:
+    a process which has already exited is only reaped, and all operations are
+    idempotent so nothing leaks even when the caller's pipes were closed
+    earlier.
+    """
+    if proc is None:
+        return
+
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    # Close any pipes the parent still holds. Closing a pipe more than once,
+    # or after the child has exited, is harmless.
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            stream.close()
 
 
 @target_factory.reg_driver
@@ -395,14 +421,83 @@ class RawNetworkInterfaceDriver(Driver):
             ns.unshare()
             yield ns
 
+    @staticmethod
+    def _forward_died(proc):
+        """Return True when a tap forward process has already exited."""
+        return proc is not None and proc.poll() is not None
+
+    def _wait_for_macvtap(self, remote_ns, remote_fwd, timeout=30.0):
+        """Wait until the remote macvtap interface shows up in the namespace."""
+        to = Timeout(float(timeout))
+        while True:
+            # Check the forward process first, so a dead forwarder raises an
+            # ExecutionError with its exit code instead of causing a timeout.
+            if self._forward_died(remote_fwd):
+                raise ExecutionError(
+                    f"Remote tap forward {remote_fwd.pid} died with exit code "
+                    f"{remote_fwd.returncode} during setup"
+                )
+
+            for link in remote_ns.get_links():
+                if link["ifname"] == "macvtap0":
+                    self.logger.debug("Remote macvtap MAC address is %s", link["address"])
+                    return link["address"]
+
+            if to.expired:
+                raise TimeoutError("Timeout waiting for remote macvtap to be established")
+
+            time.sleep(0.1)
+
+    def _has_tentative_address(self, ns):
+        """Return True while the namespace interface still has tentative addresses."""
+        data = json.loads(
+            ns.run(
+                ["ip", "-j", "addr", "show", "dev", ns.intf],
+                check=True,
+                stdout=subprocess.PIPE,
+            ).stdout
+        )
+        return any(addr.get("tentative", False) for addr in data[0].get("addr_info", []))
+
+    def _wait_for_ipv6(self, ns, remote_fwd, local_fwd, timeout=30.0):
+        """Wait for IPv6 address negotiation (DAD) in the local namespace."""
+        to = Timeout(float(timeout))
+        while True:
+            # A dead forwarder must surface as an ExecutionError containing the
+            # exit code, even when the timeout would expire in the same round.
+            if self._forward_died(remote_fwd):
+                raise ExecutionError(
+                    f"Remote tap forward {remote_fwd.pid} died with exit code "
+                    f"{remote_fwd.returncode} during setup"
+                )
+            if self._forward_died(local_fwd):
+                raise ExecutionError(
+                    f"Local tap forward {local_fwd.pid} died with exit code "
+                    f"{local_fwd.returncode} during setup"
+                )
+
+            if not self._has_tentative_address(ns):
+                return
+
+            if to.expired:
+                raise TimeoutError("Timeout waiting for IPv6 address negotiation to finish")
+
+            time.sleep(0.1)
+
     @Driver.check_active
     @step()
     @contextlib.contextmanager
     def setup_netns(self, mac_address=None):
         if not isinstance(self.iface, RemoteNetworkInterface):
+            # The default namespace needs no forwarders, tap descriptors or
+            # helper processes, so nothing has to be torn down here.
             yield DefaultNetNamespace(intf=self.iface.ifname)
             return
 
+        # Everything acquired below registers a cleanup callback. The
+        # ExitStack therefore runs the same teardown on the success path, on
+        # setup failures (timeouts, dead forwarders) and when the caller raises
+        # inside the with block.
         with contextlib.ExitStack() as ctx:
             remote_ns = ctx.enter_context(self._netns(self.iface.host))
             local_ns = ctx.enter_context(self._netns(None))
@@ -420,88 +515,46 @@ class RawNetworkInterfaceDriver(Driver):
             # Start tap forward in remote namespace
             cmd = self._wrap_command(cmd)
             self.logger.debug("running %s", cmd)
-            remote_fwd = ctx.enter_context(
-                subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stdin=subprocess.PIPE,
-                )
+            remote_fwd = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stdin=subprocess.PIPE,
             )
-            ctx.callback(lambda: remote_fwd.terminate())
+            ctx.callback(_terminate_forward, remote_fwd)
             self.logger.debug("Started remote tap forward '%s'", " ".join(remote_fwd.args))
 
-            r_macaddr = None
-            to = Timeout(30.0)
-            while True:
-                if to.expired:
-                    raise TimeoutError("Timeout waiting for remote macvtap to be established")
-
-                links = remote_ns.get_links()
-                for link in links:
-                    if link["ifname"] == "macvtap0":
-                        r_macaddr = link["address"]
-                        break
-
-                if r_macaddr is not None:
-                    break
-
-                if remote_fwd.poll() is not None:
-                    raise ExecutionError(
-                        f"Remote tap forward {remote_fwd.pid} died with {remote_fwd.returncode} during setup"
-                    )
-
-                time.sleep(0.1)
-
-            self.logger.debug("Remote macvtap MAC address is %s", r_macaddr)
+            r_macaddr = self._wait_for_macvtap(remote_ns, remote_fwd)
 
             _, fd = local_ns.create_tun(address=r_macaddr)
-            tun_fd = ctx.enter_context(os.fdopen(fd))
+            # Closing the wrapper on teardown closes the tap file descriptor.
+            tun_file = ctx.enter_context(os.fdopen(fd))
 
             links = local_ns.get_links()
             link_names = [link["ifname"] for link in links]
             assert "tap0" in link_names
 
-            cmd = local_ns.get_prefix() + ["labgrid-tap-fwd", str(tun_fd.fileno())]
+            cmd = local_ns.get_prefix() + ["labgrid-tap-fwd", str(tun_file.fileno())]
             self.logger.debug("running %s", cmd)
-            local_fwd = ctx.enter_context(
-                subprocess.Popen(
-                    cmd,
-                    stdin=remote_fwd.stdout,
-                    stdout=remote_fwd.stdin,
-                    pass_fds=(tun_fd.fileno(),),
-                )
+            local_fwd = subprocess.Popen(
+                cmd,
+                stdin=remote_fwd.stdout,
+                stdout=remote_fwd.stdin,
+                pass_fds=(tun_file.fileno(),),
             )
-            ctx.callback(lambda: local_fwd.terminate())
+            ctx.callback(_terminate_forward, local_fwd)
             self.logger.debug("Started local tap forward '%s'", " ".join(local_fwd.args))
 
-            # Close local pipes for the remote forward, now that the local forward is running
+            # Close the parent's copies of the remote forward pipes now that
+            # the local forward owns them. _terminate_forward() tolerates the
+            # already closed streams during teardown.
             remote_fwd.stdin.close()
             remote_fwd.stdout.close()
 
             ns = NetNamespace(local_ns)
+            # Release every socket created in the namespace on teardown, in
+            # addition to closing the individual NSSocket objects.
+            ctx.callback(ns.close_all_sockets)
 
-            # Wait for IPv6 address negotiation to finish
-            to = Timeout(30.0)
-            while True:
-                if to.expired:
-                    raise TimeoutError("Timeout waiting for IPv6 address negotiation to finish")
-
-                data = json.loads(
-                    ns.run(["ip", "-j", "addr", "show", "dev", ns.intf], check=True, stdout=subprocess.PIPE).stdout
-                )
-                for addr in data[0].get("addr_info", []):
-                    if addr.get("tentative", False):
-                        break
-                else:
-                    # No tentative addresses
-                    break
-
-                if remote_fwd.poll() is not None:
-                    raise ExecutionError(f"Remote tap forward {remote_fwd.pid} died with {remote_fwd.returncode}")
-
-                if local_fwd.poll() is not None:
-                    raise ExecutionError(f"Local tap forward {local_fwd.pid} died with {local_fwd.returncode}")
-
-                time.sleep(0.1)
+            self._wait_for_ipv6(ns, remote_fwd, local_fwd)
 
             yield ns
